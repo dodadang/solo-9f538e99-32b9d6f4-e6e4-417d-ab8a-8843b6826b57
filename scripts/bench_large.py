@@ -24,6 +24,7 @@ import numpy as np  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app.inference import (  # noqa: E402
+    calibrate_threshold,
     parse_model_params,
     reference_full_inference,
     tiled_segment,
@@ -81,13 +82,19 @@ def main(data_dir: str) -> None:
     print(f"tiled inference done in {elapsed:.1f}s", flush=True)
     print(f"peak RSS after inference:  {rss_mib():.1f} MiB", flush=True)
 
-    mask = np.lib.format.open_memmap(mask_path, mode="r")
-    print(f"mask shape={mask.shape} dtype={mask.dtype} "
-          f"ones={int(np.count_nonzero(mask))} total={mask.size}", flush=True)
+    # Verify the mask through bounded-memory row bands (no mmap, to stay
+    # inside the 256 MiB virtual-address budget).
+    from app.inference import DiskArray
+
     expected_shape = ((SIZE + 1) // 2, (SIZE + 1) // 2)
-    assert (h2, w2) == mask.shape == expected_shape
-    assert mask.dtype == np.uint8
-    del mask
+    mask_da = DiskArray(mask_path, np.uint8, expected_shape, create=False)
+    assert (h2, w2) == mask_da.shape == expected_shape
+    ones = 0
+    for r0 in range(0, expected_shape[0], 1024):
+        ones += int(np.count_nonzero(mask_da.read_rows(r0, min(r0 + 1024, expected_shape[0]))))
+    print(f"mask shape={expected_shape} dtype=uint8 "
+          f"ones={ones} total={expected_shape[0] * expected_shape[1]}", flush=True)
+    mask_da.close()
 
     if SIZE <= REFERENCE_LIMIT:
         image = np.load(img_path)
@@ -102,6 +109,68 @@ def main(data_dir: str) -> None:
     for p in (feat_path, mask_path):
         print(f"{os.path.basename(p)} on-disk size: "
               f"{os.path.getsize(p) / 1024**2:.1f} MiB", flush=True)
+
+    if os.environ.get("BENCH_CALIBRATE") == "1":
+        # Build a ground-truth mask on disk (block-wise, no dense temp) and
+        # run the full calibration path with the same memory instrumentation.
+        gt_path = os.path.join(data_dir, f"gt_{SIZE}.npy")
+        if not os.path.exists(gt_path):
+            print("generating ground-truth mask ...", flush=True)
+            gt = np.lib.format.open_memmap(
+                gt_path, mode="w+", dtype=np.uint8,
+                shape=((SIZE + 1) // 2, (SIZE + 1) // 2),
+            )
+            rng3 = np.random.default_rng(33)
+            block = 1024
+            for r0 in range(0, gt.shape[0], block):
+                gt[r0 : r0 + block] = rng3.integers(
+                    0, 2, size=(min(block, gt.shape[0] - r0), gt.shape[1]),
+                    dtype=np.uint8,
+                )
+            gt.flush()
+            del gt
+
+        cal_feat = os.path.join(data_dir, f"cal_feat_{SIZE}.npy")
+        cal_scores = os.path.join(data_dir, f"cal_scores_{SIZE}.npy")
+        t0 = time.time()
+        result = calibrate_threshold(
+            img_path, gt_path, layers, 1000, cal_feat, cal_scores, tile=TILE
+        )
+        print(f"calibration done in {time.time() - t0:.1f}s", flush=True)
+        print(f"peak RSS after calibration: {rss_mib():.1f} MiB", flush=True)
+        print(
+            f"threshold={result.threshold} fp={result.false_positives} "
+            f"fn={result.false_negatives} neg={result.negative_pixels}",
+            flush=True,
+        )
+        assert result.false_positives <= 1000
+
+        # The returned threshold must reproduce those counts through the
+        # regular tiled_segment code path (disk-backed, bounded memory).
+        cal_mask = os.path.join(data_dir, f"cal_mask_{SIZE}.npy")
+        tiled_segment(img_path, layers, cal_feat, cal_mask,
+                      tile=TILE, threshold=result.threshold)
+        # Count via bounded-memory row bands (no mmap: a mapped 64 MiB file
+        # would itself break the 256 MiB virtual-address budget).
+        from app.inference import DiskArray
+
+        out_shape = ((SIZE + 1) // 2, (SIZE + 1) // 2)
+        mask_da = DiskArray(cal_mask, np.uint8, out_shape, create=False)
+        gt_da = DiskArray(gt_path, np.uint8, out_shape, create=False)
+        block = 1024
+        fp = fn = 0
+        for r0 in range(0, out_shape[0], block):
+            r1 = min(r0 + block, out_shape[0])
+            m = mask_da.read_rows(r0, r1)
+            g = gt_da.read_rows(r0, r1)
+            fp += int(np.count_nonzero(m & (g == 0)))
+            fn += int(np.count_nonzero((1 - m) & (g == 1)))
+        mask_da.close()
+        gt_da.close()
+        print(f"segment-with-threshold cross-check: fp={fp} fn={fn}", flush=True)
+        assert fp == result.false_positives
+        assert fn == result.false_negatives
+        print(f"peak RSS after cross-check: {rss_mib():.1f} MiB", flush=True)
 
 
 if __name__ == "__main__":

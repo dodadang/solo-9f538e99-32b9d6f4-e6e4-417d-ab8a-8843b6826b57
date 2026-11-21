@@ -4,7 +4,6 @@ pixel-for-pixel, across odd/even sizes, tile boundaries and image borders.
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import tempfile
